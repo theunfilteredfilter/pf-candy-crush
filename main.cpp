@@ -1251,29 +1251,37 @@ void drawHUD(sf::RenderWindow& window)
 // Sets gameState and playerWon, and calls clearSave()
 void checkGameEnd()
 {
-    if(score>=target)
-    { 
-        gameState=GAME_OVER;
-        playerWon=true;
+    // 1. target reached -> the player wins
+    if (score >= target)
+    {
+        gameState = GAME_OVER;
+        playerWon = true;
+        clearSave();        // a finished game cannot be continued
+    }
+    // 2. target not reached and no moves left -> the player loses
+    //    (<= 0 instead of == 0, so it still works if movesLeft ever goes below 0)
+    else if (movesLeft <= 0)
+    {
+        gameState = GAME_OVER;
+        playerWon = false;
         clearSave();
     }
-    else if (movesLeft<=0)
-    { gameState=GAME_OVER;
-    playerWon=false;
-    clearSave();}
-    
+    // 3. otherwise nothing happens and the game goes on
 }
 
 // score = 0, nothing selected, calls loadLevel(), gameState = PLAYING
 void startNewGame()
 {
-    score=0;
-    selRow=-1;
-    selCol=-1;
-    levelMissing=!loadLevel();
-    noSavedGame=false;
-    gameState=PLAYING;
-    
+     score = 0;
+    selRow = -1;            // -1 means nothing is selected
+    selCol = -1;
+
+    // loadLevel() returns false if level.txt is missing, so levelMissing
+    // becomes true and drawGame() shows the error instead of the board
+    levelMissing = !loadLevel();
+
+    noSavedGame = false;    // hide the "No saved game" message
+    gameState = PLAYING;
 }
 
 // New Game / Continue / Exit with the selected option highlighted,
@@ -1418,12 +1426,19 @@ void drawGameOver(sf::RenderWindow& window)
 // Step 1 of the loop: read what the player did
 void handleInput(sf::RenderWindow& window)
 {
-    clicked = false;      // reset every frame
+   // 1. reset the saved input, so a click or key lasts only one frame
+    clicked = false;
     pressedKey = NONE;
+
+    // 2. go through every event SFML has collected since the last frame
     while (const std::optional event = window.pollEvent())
     {
+        // the window's X button was pressed -> close the window
         if (event->is<sf::Event::Closed>())
+        {
             window.close();
+        }
+        // a mouse button was pressed -> save the position if it was the left button
         else if (const auto* mouse = event->getIf<sf::Event::MouseButtonPressed>())
         {
             if (mouse->button == sf::Mouse::Button::Left)
@@ -1433,19 +1448,26 @@ void handleInput(sf::RenderWindow& window)
                 clicked = true;
             }
         }
-            else if(const auto*key=event->getIf<sf::Event::KeyPressed>())
-            { 
-                if(key->code==sf::Keyboard::Key::Escape)
-                pressedKey=ESCAPE;
-                else if(key->code==sf::Keyboard::Key::Enter)
-                pressedKey=ENTER;
-                else if(key->code==sf::Keyboard::Key::Up)
-                pressedKey=UP;
-                else if(key->code==sf::Keyboard::Key::Down)
-                pressedKey=DOWN;
+        // a key was pressed -> save it as one of our own key names
+        else if (const auto* key = event->getIf<sf::Event::KeyPressed>())
+        {
+            if (key->code == sf::Keyboard::Key::Escape)
+            {
+                pressedKey = ESCAPE;
             }
-        
-        
+            else if (key->code == sf::Keyboard::Key::Enter)
+            {
+                pressedKey = ENTER;
+            }
+            else if (key->code == sf::Keyboard::Key::Up)
+            {
+                pressedKey = UP;
+            }
+            else if (key->code == sf::Keyboard::Key::Down)
+            {
+                pressedKey = DOWN;
+            }
+        }
     }
 }
 
@@ -1453,36 +1475,38 @@ void handleInput(sf::RenderWindow& window)
 
 void updateGame(sf::RenderWindow& window)
 {
+   
     switch (gameState)
     {
         case MENU:
         {
+            // Up / Down move the highlight, and wrap around at the ends
             if (pressedKey == UP)
             {
                 menuSelection--;
-
                 if (menuSelection < 0)
                 {
-                    menuSelection = 2;
+                    menuSelection = MENU_BUTTONS - 1;   // from the top, jump to the last button
                 }
             }
             else if (pressedKey == DOWN)
             {
                 menuSelection++;
-
-                if (menuSelection > 2)
+                if (menuSelection > MENU_BUTTONS - 1)
                 {
-                    menuSelection = 0;
+                    menuSelection = 0;                  // from the bottom, jump to the first button
                 }
             }
+            // Enter chooses the highlighted button
             else if (pressedKey == ENTER)
             {
-                if (menuSelection == 0)
+                if (menuSelection == 0)                 // New Game
                 {
                     startNewGame();
                 }
-                else if (menuSelection == 1)
+                else if (menuSelection == 1)            // Continue
                 {
+                    // loadSave() returns false if there is no saved game
                     if (loadSave())
                     {
                         levelMissing = false;
@@ -1491,12 +1515,12 @@ void updateGame(sf::RenderWindow& window)
                     }
                     else
                     {
-                        noSavedGame = true;
+                        noSavedGame = true;             // the menu shows "No saved game"
                     }
                 }
-                else if (menuSelection == 2)
+                else if (menuSelection == 2)            // Exit
                 {
-                   window.close();
+                    window.close();
                 }
             }
             break;
@@ -1504,16 +1528,19 @@ void updateGame(sf::RenderWindow& window)
 
         case PLAYING:
         {
+            // Esc saves the game and goes back to the menu
             if (pressedKey == ESCAPE)
             {
+                // if level.txt was missing there is no real game to save
                 if (!levelMissing)
                 {
                     saveGame();
                 }
                 gameState = MENU;
-                selRow = -1;
+                selRow = -1;                            // nothing stays selected
                 selCol = -1;
             }
+            // a click on the board selects or swaps candies
             else if (clicked)
             {
                 handleBoardClick();
@@ -1523,11 +1550,12 @@ void updateGame(sf::RenderWindow& window)
 
         case GAME_OVER:
         {
+            // Enter leaves the game over screen and goes back to the menu
             if (pressedKey == ENTER)
             {
-                clearSave();
+                clearSave();                            // make sure a finished game cannot be continued
                 gameState = MENU;
-                menuSelection = 0;
+                menuSelection = 0;                      // highlight New Game again
             }
             break;
         }
