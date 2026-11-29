@@ -3,10 +3,13 @@
 #include <fstream>
 #include <cstdlib>
 #include <ctime>
+#include <string>
+#include <cmath>
+#include <cstdint>
 using namespace std;
 
 // =====================================================================
-//  SHARED NAMES - everyone uses these, do not rename
+//  SHARED NAMES - used by all three parts of the program
 // =====================================================================
 
 // ---- Game values (named constants, no magic numbers) ----
@@ -45,6 +48,584 @@ sf::Font font;
 // declared here because trySwap (above Rayan's section) calls it
 void checkGameEnd();
 
+// =====================================================================
+//  GRAPHICS HELPERS  (written with AI help, as the project rules allow)
+//  These functions only DRAW things. None of them changes board, score,
+//  movesLeft, selRow, selCol or any other game data.
+// =====================================================================
+
+// ---- Graphics values ----
+const int CANDY_TYPES = 6;                   // candies are the numbers 1..6
+const unsigned int WINDOW_W = 600, WINDOW_H = 680;
+const float HUD_HEIGHT = 80.f;               // the strip at the top for score/moves/target
+const float CANDY_RADIUS = 26.f;             // a candy is about 52 px wide inside a 70 px cell
+const float CELL_GAP = 4.f;                  // space between cells, so the grid shows
+const float PI = 3.14159265f;
+
+// ---- Menu button layout ----
+const int MENU_BUTTONS = 3;                  // New Game, Continue, Exit
+const float MENU_BUTTON_W = 280.f, MENU_BUTTON_H = 58.f;
+const float MENU_FIRST_Y = 330.f;            // top of the first button
+const float MENU_GAP = 76.f;                 // distance from one button to the next
+
+// ---- Candy colours: candyColors[1] is candy 1, and so on ----
+const sf::Color candyColors[CANDY_TYPES + 1] = {
+    sf::Color(0, 0, 0, 0),         // 0: empty (never drawn)
+    sf::Color(235, 45, 70),        // 1: red
+    sf::Color(255, 140, 25),       // 2: orange
+    sf::Color(255, 210, 40),       // 3: yellow
+    sf::Color(55, 200, 85),        // 4: green
+    sf::Color(45, 125, 255),       // 5: blue
+    sf::Color(175, 85, 245) };     // 6: purple
+
+// ---- Looks-only counters ----
+int frameCount = 0;            // counts every frame, used for pulsing / bobbing
+int gameOverFrames = 0;        // frames since the game ended (for the fade-in)
+int lastDrawnState = MENU;     // lets drawGame notice the moment a game ends
+
+// Particles: small dots that fly out when candies pop, and confetti when you win.
+// Parallel arrays: particle i is partX[i], partY[i], ... A particle is alive while partLife > 0
+const int MAX_PARTICLES = 500;
+float     partX[MAX_PARTICLES], partY[MAX_PARTICLES];
+float     partVX[MAX_PARTICLES], partVY[MAX_PARTICLES];   // speed in pixels per frame
+int       partLife[MAX_PARTICLES], partMaxLife[MAX_PARTICLES];
+sf::Color partColor[MAX_PARTICLES];
+bool      partPaper[MAX_PARTICLES];                       // true = falling paper square, false = round dot
+
+// the centre of a cell in pixels
+float cellCenterX(int col) { return BOARD_X + col * CELL + CELL / 2; }
+float cellCenterY(int row) { return BOARD_Y + row * CELL + CELL / 2; }
+
+// random decimal number between low and high
+float randomFloat(float low, float high)
+{
+    return low + (high - low) * (rand() % 1000) / 999.f;
+}
+
+// keeps a number between 0 and 1
+float clamp01(float value)
+{
+    if (value < 0.f) return 0.f;
+    if (value > 1.f) return 1.f;
+    return value;
+}
+
+// mixes two colours: t = 0 gives a, t = 1 gives b, t = 0.5 is half-half
+sf::Color mixColor(sf::Color a, sf::Color b, float t)
+{
+    return sf::Color(static_cast<std::uint8_t>(a.r + (b.r - a.r) * t),
+                     static_cast<std::uint8_t>(a.g + (b.g - a.g) * t),
+                     static_cast<std::uint8_t>(a.b + (b.b - a.b) * t),
+                     static_cast<std::uint8_t>(a.a + (b.a - a.a) * t));
+}
+
+// makes a colour more see-through: alpha 1 = unchanged, alpha 0 = invisible
+sf::Color fade(sf::Color color, float alpha)
+{
+    color.a = static_cast<std::uint8_t>(color.a * clamp01(alpha));
+    return color;
+}
+
+// puts one confetti piece in the first free slot (if all 500 are busy, it is skipped)
+void spawnParticle(float x, float y, float vx, float vy, int life, sf::Color color, bool paper)
+{
+    for (int i = 0; i < MAX_PARTICLES; i++)
+    {
+        if (partLife[i] <= 0)
+        {
+            partX[i] = x;    partY[i] = y;
+            partVX[i] = vx;  partVY[i] = vy;
+            partLife[i] = life;
+            partMaxLife[i] = life;
+            partColor[i] = color;
+            partPaper[i] = paper;
+            return;
+        }
+    }
+}
+
+// colourful paper falling from the top of the window (when the player wins)
+void spawnConfetti()
+{
+    const int PIECES = 160;
+    for (int i = 0; i < PIECES; i++)
+    {
+        sf::Color color = candyColors[rand() % CANDY_TYPES + 1];
+        spawnParticle(randomFloat(0.f, (float)WINDOW_W), randomFloat(-200.f, 0.f),
+                      randomFloat(-1.5f, 1.5f), randomFloat(1.f, 4.f),
+                      (int)randomFloat(150.f, 240.f), color, true);
+    }
+}
+
+// moves every live confetti piece and pulls it down a little (gravity)
+void updateParticles()
+{
+    for (int i = 0; i < MAX_PARTICLES; i++)
+    {
+        if (partLife[i] > 0)
+        {
+            partX[i] += partVX[i];
+            partY[i] += partVY[i];
+            if (partPaper[i])
+                partVY[i] += 0.03f;     // paper falls slowly
+            else
+                partVY[i] += 0.25f;     // candy bits fall fast
+            partVX[i] *= 0.98f;         // a little air friction
+            partLife[i]--;
+        }
+    }
+}
+
+void drawParticles(sf::RenderWindow& window)
+{
+    sf::CircleShape dot;
+    sf::RectangleShape paper({9.f, 5.f});
+    paper.setOrigin({4.5f, 2.5f});
+
+    for (int i = 0; i < MAX_PARTICLES; i++)
+    {
+        if (partLife[i] <= 0)
+            continue;
+
+        float lifeLeft = (float)partLife[i] / partMaxLife[i];   // 1 -> 0 as it gets older
+        if (partPaper[i])
+        {
+            paper.setPosition({partX[i], partY[i]});
+            paper.setRotation(sf::degrees(partLife[i] * 7.f + i * 37.f));  // spins while falling
+            paper.setFillColor(fade(partColor[i], lifeLeft * 2.f));
+            window.draw(paper);
+        }
+        else
+        {
+            float radius = 1.5f + 4.f * lifeLeft;                  // shrinks as it gets older
+            dot.setRadius(radius);
+            dot.setOrigin({radius, radius});
+            dot.setPosition({partX[i], partY[i]});
+            dot.setFillColor(fade(partColor[i], lifeLeft));
+            window.draw(dot);
+        }
+    }
+}
+
+// A rectangle with round corners. SFML has no such shape, so we build it
+// from points: a quarter circle for each corner, going clockwise.
+sf::ConvexShape makeRoundedRect(float width, float height, float radius)
+{
+    const int POINTS_PER_CORNER = 6;
+    sf::ConvexShape shape(POINTS_PER_CORNER * 4);
+
+    // the corners must not touch each other, or two points would land on
+    // the same spot and the outline would get spikes
+    float smallerSide = (width < height) ? width : height;
+    if (radius > smallerSide / 2 - 1)
+        radius = smallerSide / 2 - 1;
+
+    // centre of each corner's circle: top-right, bottom-right, bottom-left, top-left
+    float cornerX[4] = { width - radius, width - radius, radius, radius };
+    float cornerY[4] = { radius, height - radius, height - radius, radius };
+    float startAngle[4] = { -90.f, 0.f, 90.f, 180.f };   // in degrees
+
+    int index = 0;
+    for (int corner = 0; corner < 4; corner++)
+    {
+        for (int i = 0; i < POINTS_PER_CORNER; i++)
+        {
+            float degrees = startAngle[corner] + 90.f * i / (POINTS_PER_CORNER - 1);
+            float angle = degrees * PI / 180.f;
+            shape.setPoint(index, { cornerX[corner] + radius * cos(angle),
+                                    cornerY[corner] + radius * sin(angle) });
+            index++;
+        }
+    }
+    return shape;
+}
+
+void drawRoundedRect(sf::RenderWindow& window, float x, float y, float width, float height,
+                     float radius, sf::Color fill, sf::Color outline, float outlineThickness)
+{
+    sf::ConvexShape shape = makeRoundedRect(width, height, radius);
+    shape.setPosition({x, y});
+    shape.setFillColor(fill);
+    shape.setOutlineColor(outline);
+    shape.setOutlineThickness(outlineThickness);
+    window.draw(shape);
+}
+
+// -1 for negative numbers, +1 otherwise
+float signOf(float value)
+{
+    return value < 0.f ? -1.f : 1.f;
+}
+
+// One point on the outline of a candy: where the edge is at a given angle.
+// Every candy colour has its own shape, so candies are easy to tell apart.
+// Only the distance from the centre (0, 0) changes between the shapes.
+sf::Vector2f candyPoint(int type, float angle, float radius)
+{
+    float cx = cos(angle), sy = sin(angle);
+
+    if (type == 1)          // red: round jawbreaker
+    {
+        return sf::Vector2f(radius * cx, radius * sy);
+    }
+    if (type == 2)          // orange: soft hexagon
+    {
+        // distance to a hexagon's edge depends on the angle inside each 60 degree slice
+        float slice = PI / 3;
+        float a = fmod(angle, slice);
+        if (a < 0) a += slice;
+        if (a > slice / 2) a -= slice;
+        float hexagon = radius * cos(PI / 6) / cos(a);
+        float r = 0.7f * hexagon + 0.3f * radius * 0.92f;   // mix with a circle to soften it
+        return sf::Vector2f(r * cx, r * sy);
+    }
+    if (type == 3)          // yellow: wide lemon drop
+    {
+        return sf::Vector2f(radius * 1.12f * cx, radius * 0.80f * sy);
+    }
+    if (type == 4)          // green: rounded square ("squircle")
+    {
+        return sf::Vector2f(radius * 0.92f * signOf(cx) * pow(fabs(cx), 0.5f),
+                            radius * 0.92f * signOf(sy) * pow(fabs(sy), 0.5f));
+    }
+    if (type == 5)          // blue: tall rounded diamond
+    {
+        return sf::Vector2f(radius * 0.95f * signOf(cx) * pow(fabs(cx), 1.35f),
+                            radius * 1.15f * signOf(sy) * pow(fabs(sy), 1.35f));
+    }
+
+    // purple: soft five-point star
+    float wave = (1 + cos(5 * (angle + PI / 2))) / 2;   // 1 at each tip, 0 between tips
+    float r = radius * (0.58f + 0.47f * wave * wave);
+    return sf::Vector2f(r * cx, r * sy);
+}
+
+// Builds a candy by walking once around the centre and placing a point every few degrees
+sf::ConvexShape makeCandyShape(int type, float radius)
+{
+    const int SHAPE_POINTS = 48;
+    sf::ConvexShape shape(SHAPE_POINTS);
+
+    for (int i = 0; i < SHAPE_POINTS; i++)
+    {
+        float angle = 2 * PI * i / SHAPE_POINTS - PI / 2;   // start at the top
+        shape.setPoint(i, candyPoint(type, angle, radius));
+    }
+    return shape;
+}
+
+// the shiny white spot on a candy (closer to the centre on the star, so it stays inside it)
+void drawCandyShine(sf::RenderWindow& window, int type, float x, float y, float radius, float alpha)
+{
+    float shineDistance = (type == 6) ? 0.6f : 1.f;
+    float shineRadius = radius * 0.2f;
+    sf::CircleShape shine(shineRadius);
+    shine.setOrigin({shineRadius, shineRadius});
+    shine.setScale({1.5f, 0.8f});
+    shine.setRotation(sf::degrees(-35.f));
+    shine.setFillColor(fade(sf::Color(255, 255, 255, 190), alpha));
+    shine.setPosition({x - radius * 0.32f * shineDistance, y - radius * 0.42f * shineDistance});
+    window.draw(shine);
+}
+
+// Draws one candy centred at (x, y). scale makes it bigger/smaller,
+// alpha 0..1 makes it see-through.
+// A number that is not 1..6 is simply not drawn, so a bad level file cannot crash the drawing.
+void drawCandy(sf::RenderWindow& window, int type, float x, float y, float scale, float alpha)
+{
+    if (type < 1 || type > CANDY_TYPES)
+        return;
+
+    sf::Color base = candyColors[type];
+    float radius = CANDY_RADIUS * scale;
+    sf::ConvexShape shape = makeCandyShape(type, radius);
+
+    // 1. soft shadow, a little lower and to the right
+    shape.setFillColor(fade(sf::Color(0, 0, 0, 90), alpha));
+    shape.setPosition({x + 2.f, y + 4.f});
+    window.draw(shape);
+
+    // 2. the candy itself, with a darker edge
+    shape.setFillColor(fade(base, alpha));
+    shape.setOutlineColor(fade(mixColor(base, sf::Color::Black, 0.45f), alpha));
+    shape.setOutlineThickness(2.f);
+    shape.setPosition({x, y});
+    window.draw(shape);
+
+    // 3. a lighter, smaller copy towards the top-left makes it look round (3D)
+    shape.setOutlineThickness(0.f);
+    shape.setFillColor(fade(mixColor(base, sf::Color::White, 0.3f), alpha));
+    shape.setScale({0.66f, 0.66f});
+    shape.setPosition({x - radius * 0.1f, y - radius * 0.12f});
+    window.draw(shape);
+
+    // 4. a shiny white spot
+    drawCandyShine(window, type, x, y, radius, alpha);
+}
+
+// Draws text with its CENTRE at (x, y).
+void drawText(sf::RenderWindow& window, const string& str, unsigned int size, float x, float y,
+              sf::Color fill, sf::Color outline = sf::Color::Transparent,
+              float outlineThickness = 0.f, float scale = 1.f)
+{
+    sf::Text text(font, str, size);
+    text.setFillColor(fill);
+    text.setOutlineColor(outline);
+    text.setOutlineThickness(outlineThickness);
+
+    // move the origin to the middle of the text, so (x, y) is its centre
+    sf::FloatRect bounds = text.getLocalBounds();
+    text.setOrigin({bounds.position.x + bounds.size.x / 2.f,
+                    bounds.position.y + bounds.size.y / 2.f});
+    text.setPosition({x, y});
+    text.setScale({scale, scale});
+    window.draw(text);
+}
+
+// purple-to-blue sky
+void drawSky(sf::RenderWindow& window)
+{
+    float w = (float)WINDOW_W, h = (float)WINDOW_H;
+    sf::Color top(122, 44, 150), bottom(30, 20, 84);
+
+    // a rectangle made of 4 corners; SFML blends the colours between them
+    sf::VertexArray sky(sf::PrimitiveType::TriangleStrip, 4);
+    sky[0].position = {0.f, 0.f};  sky[0].color = top;
+    sky[1].position = {w, 0.f};    sky[1].color = top;
+    sky[2].position = {0.f, h};    sky[2].color = bottom;
+    sky[3].position = {w, h};      sky[3].color = bottom;
+    window.draw(sky);
+}
+
+// soft bubbles floating up
+void drawBubbles(sf::RenderWindow& window)
+{
+    float h = (float)WINDOW_H;
+    const int BUBBLE_COUNT = 14;
+    for (int i = 0; i < BUBBLE_COUNT; i++)
+    {
+        // each bubble gets its own size, speed and column from its number i
+        float radius = 12.f + (i * 37) % 40;
+        float speed = 0.25f + (i % 4) * 0.12f;
+        float x = (float)((i * 173) % WINDOW_W) + sin(frameCount * 0.01f + i) * 20.f;
+        float travel = h + 2 * radius;                       // bottom edge to top edge
+        float y = h + radius - fmod(i * 97.f + frameCount * speed, travel);
+
+        sf::CircleShape bubble(radius);
+        bubble.setOrigin({radius, radius});
+        bubble.setPosition({x, y});
+        bubble.setFillColor(sf::Color(255, 255, 255, 14));
+        bubble.setOutlineColor(sf::Color(255, 255, 255, 30));
+        bubble.setOutlineThickness(1.5f);
+        window.draw(bubble);
+    }
+}
+
+// the sky with the bubbles on top
+void drawBackground(sf::RenderWindow& window)
+{
+    drawSky(window);
+    drawBubbles(window);
+}
+
+// =====================================================================
+//  ANIMATION  (written with AI help - looks only)
+//  board[][] is always correct straight away. The numbers below only say
+//  how far each candy is DRAWN away from its real cell, so it can slide
+//  or fall into place over a few frames. The game logic does not read them.
+//  The small calls to gfx... functions inside the logic functions are marked [GFX].
+// =====================================================================
+
+// ---- Timing (the game runs at 60 frames every second) ----
+const int   POPUP_FRAMES = 70;       // how long "Sweet!" stays on screen
+const int   SAVED_FRAMES = 110;      // how long "Game saved!" stays on the menu
+const int   SHAKE_FRAMES = 18;       // wrong swap: the candies shake this long
+const float FALL_SPEED = 12.f;       // pixels a falling candy moves every frame
+const float SLIDE_SPEED = 10.f;      // pixels a swapped candy moves every frame
+
+// How far each candy is drawn away from its real cell, in pixels.
+// Example: offsetY = -140 means "draw it 2 cells higher, it is still falling".
+float offsetX[ROWS][COLS];
+float offsetY[ROWS][COLS];
+
+int chainRounds = 0;                 // how many rounds the last move needed
+int moveStartScore = 0;              // score before the last move (to show "+30")
+
+// "Sweet!" message in the middle of the board
+string    popupText = "";
+int       popupPoints = 0;
+sf::Color popupColor = sf::Color::White;
+int       popupTimer = 0;
+
+// a wrong swap makes these two candies shake
+int shakeTimer = 0;
+int shakeR1 = 0, shakeC1 = 0, shakeR2 = 0, shakeC2 = 0;
+
+// "Game saved!" on the menu after Esc
+int savedTimer = 0;
+
+// moves a number one step closer to 0 without jumping past it
+float moveTowardZero(float value, float step)
+{
+    if (value > step)  return value - step;
+    if (value < -step) return value + step;
+    return 0.f;
+}
+
+// true while any candy is still sliding or falling into its place
+bool isAnimating()
+{
+    for (int r = 0; r < ROWS; r++)
+        for (int c = 0; c < COLS; c++)
+            if (offsetX[r][c] != 0.f || offsetY[r][c] != 0.f)
+                return true;
+    return false;
+}
+
+// every frame: candies slide a bit closer to their cells, timers count down
+void updateAnimations()
+{
+    for (int r = 0; r < ROWS; r++)
+    {
+        for (int c = 0; c < COLS; c++)
+        {
+            offsetX[r][c] = moveTowardZero(offsetX[r][c], SLIDE_SPEED);
+            offsetY[r][c] = moveTowardZero(offsetY[r][c], FALL_SPEED);
+        }
+    }
+    if (popupTimer > 0) popupTimer--;
+    if (shakeTimer > 0) shakeTimer--;
+    if (savedTimer > 0) savedTimer--;
+}
+
+// the whole board starts above the window and rains down, column by column
+void dropInWholeBoard()
+{
+    const float COLUMN_DELAY = 25.f;   // each column starts a little higher -> a wave
+    for (int r = 0; r < ROWS; r++)
+    {
+        for (int c = 0; c < COLS; c++)
+        {
+            offsetX[r][c] = 0.f;
+            offsetY[r][c] = -(ROWS * CELL + c * COLUMN_DELAY);
+        }
+    }
+}
+
+void showPopup(string text, int points, sf::Color color)
+{
+    popupText = text;
+    popupPoints = points;
+    popupColor = color;
+    popupTimer = POPUP_FRAMES;
+}
+
+// picks a nice word for a move: bigger chains and more candies = better word
+void showMoveMessage(int points)
+{
+    string word = "";
+    sf::Color color(255, 225, 80);              // gold
+    if (chainRounds >= 3)
+    {
+        word = "SUGAR RUSH!";
+        color = sf::Color(255, 120, 200);       // pink
+    }
+    else if (chainRounds == 2)
+        word = "Sweet Chain!";
+    else if (points >= 50)
+        word = "Amazing!";
+    else if (points >= 40)
+        word = "Great!";
+    showPopup(word, points, color);
+}
+
+// a small explosion of dots where a candy was removed
+void spawnBurst(float x, float y, sf::Color color)
+{
+    const int DOTS = 7;
+    for (int i = 0; i < DOTS; i++)
+    {
+        spawnParticle(x, y, randomFloat(-4.f, 4.f), randomFloat(-6.f, 1.f),
+                      (int)randomFloat(25.f, 40.f), color, false);
+    }
+}
+
+// ---- The calls that are placed inside the logic functions ----
+// Each one only changes the numbers above, never board, score or movesLeft.
+
+// removeMatches: this candy is about to be removed -> pop effect
+void gfxPop(int r, int c)
+{
+    if (board[r][c] >= 1 && board[r][c] <= CANDY_TYPES)
+        spawnBurst(cellCenterX(c) + offsetX[r][c], cellCenterY(r) + offsetY[r][c],
+                   candyColors[board[r][c]]);
+    offsetX[r][c] = 0.f;
+    offsetY[r][c] = 0.f;
+}
+
+// removeMatches: one round of the chain is done -> choose the message
+void gfxMatchRound()
+{
+    chainRounds++;
+    showMoveMessage(score - moveStartScore);
+}
+
+// dropCandies: the candy that was in row fromRow is now in row toRow -> it falls
+void gfxFall(int fromRow, int toRow, int col)
+{
+    offsetX[toRow][col] = offsetX[fromRow][col];
+    offsetY[toRow][col] = offsetY[fromRow][col] + (fromRow - toRow) * CELL;
+}
+
+// refill: a new candy appeared -> it falls in from above the board
+void gfxNew(int row, int col)
+{
+    offsetX[row][col] = 0.f;
+    offsetY[row][col] = -(row + 1) * CELL;
+}
+
+// trySwap, swap accepted: the two candies slide from each other's cell
+void gfxSwapAccepted(int r1, int c1, int r2, int c2)
+{
+    offsetX[r1][c1] = (c2 - c1) * CELL;   offsetY[r1][c1] = (r2 - r1) * CELL;
+    offsetX[r2][c2] = (c1 - c2) * CELL;   offsetY[r2][c2] = (r1 - r2) * CELL;
+    chainRounds = 0;
+    moveStartScore = score;
+}
+
+// trySwap, swap rejected: the two candies shake
+void gfxSwapRejected(int r1, int c1, int r2, int c2)
+{
+    shakeR1 = r1;  shakeC1 = c1;
+    shakeR2 = r2;  shakeC2 = c2;
+    shakeTimer = SHAKE_FRAMES;
+}
+
+// "Sweet!" and "+30" in the middle of the board after a move
+void drawPopup(sf::RenderWindow& window)
+{
+    if (popupTimer <= 0)
+        return;
+
+    int age = POPUP_FRAMES - popupTimer;          // frames since it appeared
+    float scale = 0.5f + 0.05f * age;             // grows quickly ...
+    if (scale > 1.f) scale = 1.f;                 // ... up to normal size
+    float alpha = clamp01(popupTimer / 20.f);     // fades out in the last 20 frames
+    float centerX = BOARD_X + COLS * CELL / 2;
+    float y = BOARD_Y + ROWS * CELL / 2 - age * 0.7f;   // floats upwards
+
+    if (popupText != "")
+    {
+        drawText(window, popupText, 46, centerX, y, fade(popupColor, alpha),
+                 fade(sf::Color(90, 15, 70), alpha), 5.f, scale);
+    }
+    if (popupPoints > 0)
+    {
+        float pointsY = (popupText != "") ? y + 50.f : y;
+        drawText(window, "+" + to_string(popupPoints), 32, centerX, pointsY,
+                 fade(sf::Color::White, alpha), fade(sf::Color(90, 15, 70), alpha), 4.f, scale);
+    }
+}
 
 // =====================================================================
 //  UBAID - finding matches, clearing, falling, refilling
@@ -134,6 +715,7 @@ int removeMatches()
         {
             if(marked[r][c])
             {
+                gfxPop(r,c);   // [GFX]
                 board[r][c]=0;
                 score+=POINTS_PER_CANDY;
                 removed++;
@@ -141,6 +723,7 @@ int removeMatches()
 
         }
     }
+    gfxMatchRound();   // [GFX]
     return removed;
 }
 
@@ -155,6 +738,7 @@ void dropCandies()
        if(board[r][c]!=0)
        {
         board[writeRow][c]=board[r][c];
+        gfxFall(r,writeRow,c);   // [GFX]
         writeRow--;
        }
     }
@@ -175,6 +759,7 @@ void refill()
             if(board[r][c]==0)
             {
                 board[r][c]=rand() % 6+1;
+                gfxNew(r,c);   // [GFX]
             }
         }
     }
@@ -241,7 +826,6 @@ bool findWorkingSwap(int& r1, int& c1, int& r2, int& c2)
     return false;   
 }
 
-
 // =====================================================================
 //  SAIM - board from file, selecting and swapping, saving
 // =====================================================================
@@ -281,24 +865,19 @@ bool loadLevel()
     return true;
 }
 
-// Nested loops: dark square for each cell, coloured circle on top,
+// Nested loops: dark square for each cell, candy on top,
 // white ring on the selected candy
 void drawBoard(sf::RenderWindow& window)
 {
-    // colour for every candy number: colors[1] is candy 1, and so on
-    sf::Color colors[7] = { sf::Color(25, 25, 45),     // 0: empty
-                            sf::Color::Red,            // 1
-                            sf::Color(255, 150, 0),    // 2: orange
-                            sf::Color::Yellow,         // 3
-                            sf::Color::Green,          // 4
-                            sf::Color::Blue,           // 5
-                            sf::Color(170, 90, 255) }; // 6: purple
+    float boardWidth = COLS * CELL, boardHeight = ROWS * CELL;
+    const float FRAME = 8.f;   // the board panel sticks out this much around the cells
 
-    // one square and one circle, moved and reused for every cell
-    sf::RectangleShape cell({66.f, 66.f});      // 4 px smaller than CELL, so grid lines show
-    cell.setFillColor(sf::Color(25, 25, 45));
-    sf::CircleShape candy(28.f);                // 56 px wide, fits inside a 70 px cell
+    // 1. one big panel behind the whole board
+    drawRoundedRect(window, BOARD_X - FRAME, BOARD_Y - FRAME,
+                    boardWidth + 2 * FRAME, boardHeight + 2 * FRAME, 18.f,
+                    sf::Color(20, 10, 45, 200), sf::Color(255, 255, 255, 70), 2.f);
 
+    // 2. a square for every cell (two shades like a chess board), with a gap so the grid shows
     for (int r = 0; r < ROWS; r++)
     {
         for (int c = 0; c < COLS; c++)
@@ -307,27 +886,65 @@ void drawBoard(sf::RenderWindow& window)
             float x = BOARD_X + c * CELL;
             float y = BOARD_Y + r * CELL;
 
-            // dark square, 2 px in from each side: (70 - 66) / 2 = 2
-            cell.setPosition({x + 2, y + 2});
-            window.draw(cell);
-
-            // candy on top, centred: (70 - 56) / 2 = 7
-            // its colour comes from its number in the board
-            candy.setFillColor(colors[board[r][c]]);
-            candy.setPosition({x + 7, y + 7});
-
-            // white ring on the selected candy only; reset it for the others
-            // because the same circle is reused for every cell
+            sf::Color cellColor = ((r + c) % 2 == 0) ? sf::Color(72, 50, 125, 215)
+                                                     : sf::Color(56, 38, 102, 215);
             if (r == selRow && c == selCol)
+                cellColor = sf::Color(150, 115, 230, 235);   // lighter square under the selected candy
+
+            drawRoundedRect(window, x + CELL_GAP / 2, y + CELL_GAP / 2,
+                            CELL - CELL_GAP, CELL - CELL_GAP, 10.f,
+                            cellColor, sf::Color::Transparent, 0.f);
+        }
+    }
+
+    // 3. the candies on top: the colour/shape comes from the number in board[][]
+    for (int r = 0; r < ROWS; r++)
+    {
+        for (int c = 0; c < COLS; c++)
+        {
+            if (board[r][c] == 0)
+                continue;
+
+            // centre of the cell, plus how far the candy still has to slide
+            float x = cellCenterX(c) + offsetX[r][c];
+            float y = cellCenterY(r) + offsetY[r][c];
+
+            // a wrong swap shakes the two candies left and right
+            bool shaking = shakeTimer > 0 &&
+                           ((r == shakeR1 && c == shakeC1) || (r == shakeR2 && c == shakeC2));
+            if (shaking)
+                x += sin(shakeTimer * 1.3f) * 5.f;
+
+            // candies coming in from above the board fade in
+            float alpha = 1.f;
+            float firstRowCenter = BOARD_Y + CELL / 2;
+            if (y < firstRowCenter)
             {
-                candy.setOutlineThickness(4.f);
-                candy.setOutlineColor(sf::Color::White);
+                alpha = 1.f - (firstRowCenter - y) / CELL;
+                if (alpha <= 0.f)
+                    continue;
             }
-            else
+
+            // the selected candy pulses a little
+            bool selected = (r == selRow && c == selCol);
+            float scale = 1.f;
+            if (selected)
+                scale = 1.f + 0.07f * sin(frameCount * 0.15f);
+
+            drawCandy(window, board[r][c], x, y, scale, alpha);
+
+            // white ring around the selected candy
+            if (selected)
             {
-                candy.setOutlineThickness(0.f);
+                float ringRadius = CANDY_RADIUS + 6.f;
+                sf::CircleShape ring(ringRadius);
+                ring.setOrigin({ringRadius, ringRadius});
+                ring.setPosition({x, y});
+                ring.setFillColor(sf::Color::Transparent);
+                ring.setOutlineThickness(4.f);
+                ring.setOutlineColor(sf::Color::White);
+                window.draw(ring);
             }
-            window.draw(candy);
         }
     }
 }
@@ -372,12 +989,14 @@ void trySwap(int r1, int c1, int r2, int c2)
         temp = board[r1][c1];
         board[r1][c1] = board[r2][c2];
         board[r2][c2] = temp;
+        gfxSwapRejected(r1, c1, r2, c2);   // [GFX] shake (looks only)
     }
     else
     {
         // 3. the swap made a match -> it costs one move, then the matches
         //    are removed, candies fall and refill (chains included),
         //    and we check whether the player has won or lost
+        gfxSwapAccepted(r1, c1, r2, c2);   // [GFX] slide (looks only)
         movesLeft--;
         resolveMatches();
         checkGameEnd();
@@ -514,154 +1133,250 @@ void clearSave()
     fout.close();   // close straight away, leaving the file empty
 }
 
-
 // =====================================================================
 //  RAYAN - HUD, menu, game states, game over screen
 // =====================================================================
 
-// Loads a .ttf font file from the project folder into font
+// Loads a .ttf font file from the project folder into font.
+// If font.ttf is not there, it tries fonts that come with Windows.
 bool loadFont()
-{ if(!font.openFromFile("arial.ttf"))
-    { cout<<"font loading failed !"<<endl;
-    
-    return false;  }
+{
+    const int FONT_FILES = 5;
+    string fontFiles[FONT_FILES] = { "arial.ttf",
+                                     "font.ttf",
+                                     "C:/Windows/Fonts/arialbd.ttf",
+                                     "C:/Windows/Fonts/arial.ttf",
+                                     "C:/Windows/Fonts/segoeui.ttf" };
+    for (int i = 0; i < FONT_FILES; i++)
+    {
+        if (font.openFromFile(fontFiles[i]))
+        {
+            return true;
+        }
+    }
+    cout << "font loading failed !" << endl;
+    return false;
+}
 
-    return true; 
+// one column of the HUD: small label on top, big number under it
+void drawStat(sf::RenderWindow& window, string label, int value, float centerX, sf::Color valueColor)
+{
+    drawText(window, label, 13, centerX, 20.f, sf::Color(255, 220, 245, 210));
+    drawText(window, to_string(value), 28, centerX, 41.f, valueColor, sf::Color(80, 20, 70), 3.f);
 }
 
 // Top 80-pixel strip: score, moves left, target
 void drawHUD(sf::RenderWindow& window)
 {
-    sf ::Text scoreText(font,"Score :"+to_string(score),22);
-    sf ::Text movesText(font,"Moves :"+to_string(movesLeft),22);
-    sf ::Text targetText(font,"Target :"+to_string(target),22);
-    scoreText.setPosition({20.f,25.f});
-     movesText.setPosition({240.f,25.f});
-    targetText.setPosition({430.f,25.f});
-    scoreText.setFillColor(sf::Color::White);
-    movesText.setFillColor(sf::Color::White);
-    targetText.setFillColor(sf::Color::White);
-    window.draw(scoreText);
-    window.draw(movesText);
-    window.draw(targetText);
-    
+    const float MARGIN = 10.f;
+    float panelWidth = WINDOW_W - 2 * MARGIN;
 
-    
+    // glass panel
+    drawRoundedRect(window, MARGIN, 6.f, panelWidth, HUD_HEIGHT - 12.f, 16.f,
+                    sf::Color(255, 255, 255, 32), sf::Color(255, 255, 255, 80), 2.f);
+
+    // three columns: each one is a third of the panel wide
+    float third = panelWidth / 3;
+    float scoreX  = MARGIN + third / 2;
+    float movesX  = MARGIN + third * 1.5f;
+    float targetX = MARGIN + third * 2.5f;
+
+    // thin lines between the columns
+    sf::RectangleShape divider({2.f, 34.f});
+    divider.setFillColor(sf::Color(255, 255, 255, 50));
+    divider.setPosition({MARGIN + third, 16.f});
+    window.draw(divider);
+    divider.setPosition({MARGIN + 2 * third, 16.f});
+    window.draw(divider);
+
+    // moves turn red when only a few are left
+    const int FEW_MOVES = 5;
+    sf::Color movesColor = (movesLeft <= FEW_MOVES) ? sf::Color(255, 100, 110) : sf::Color::White;
+
+    drawStat(window, "SCORE", score, scoreX, sf::Color::White);
+    drawStat(window, "MOVES", movesLeft, movesX, movesColor);
+    drawStat(window, "TARGET", target, targetX, sf::Color(255, 225, 90));
+
+    // progress bar: how close the score is to the target
+    float barX = MARGIN + 20.f, barY = 61.f, barWidth = panelWidth - 40.f, barHeight = 7.f;
+    drawRoundedRect(window, barX, barY, barWidth, barHeight, 3.5f,
+                    sf::Color(0, 0, 0, 90), sf::Color::Transparent, 0.f);
+
+    float progress = 0.f;
+    if (target > 0)
+        progress = clamp01((float)score / target);
+    if (progress > 0.f)
+    {
+        float fillWidth = barWidth * progress;
+        if (fillWidth < barHeight) fillWidth = barHeight;    // keep the round ends visible
+        sf::Color barColor = (progress >= 1.f) ? sf::Color(255, 215, 70) : sf::Color(255, 105, 185);
+        drawRoundedRect(window, barX, barY, fillWidth, barHeight, 3.5f,
+                        barColor, sf::Color::Transparent, 0.f);
+    }
 }
 
 // If score >= target: player wins. Else if movesLeft == 0: game over.
 // Sets gameState and playerWon, and calls clearSave()
 void checkGameEnd()
 {
-    if (score >= target)
-    {
-        gameState = GAME_OVER;
-        playerWon = true;
-        clearSave();        // a finished game cannot be continued
+    if(score>=target)
+    { 
+        gameState=GAME_OVER;
+        playerWon=true;
+        clearSave();
     }
-    else if (movesLeft <= 0)
-    {
-        gameState = GAME_OVER;
-        playerWon = false;
-        clearSave();        // a finished game cannot be continued
-    }
+    else if (movesLeft<=0)
+    { gameState=GAME_OVER;
+    playerWon=false;
+    clearSave();}
+    
 }
 
 // score = 0, nothing selected, calls loadLevel(), gameState = PLAYING
 void startNewGame()
 {
-    score = 0;
-    selRow = -1;
-    selCol = -1;
-    levelMissing = !loadLevel();   // true if level.txt is missing, drawGame() then shows the error
-    noSavedGame = false;
-    gameState = PLAYING;
+    score=0;
+    selRow=-1;
+    selCol=-1;
+    levelMissing=!loadLevel();
+    noSavedGame=false;
+    gameState=PLAYING;
+    
 }
 
 // New Game / Continue / Exit with the selected option highlighted,
 // and the "No saved game" message when needed
 void drawMenu(sf::RenderWindow& window)
 {
-    sf::Text title(font, "Candy Crush", 45);
-    title.setPosition({155.f, 100.f});
-    title.setFillColor(sf::Color::Yellow);
+    float centerX = WINDOW_W / 2.f;
 
-    sf::Text newGame(font, "New Game", 30);
-    newGame.setPosition({220.f, 250.f});
+    // title, bobbing up and down slowly, with a shadow under it
+    float titleY = 120.f + sin(frameCount * 0.05f) * 6.f;
+    drawText(window, "Candy Crush", 66, centerX + 3, titleY + 6, sf::Color(40, 5, 40, 120));
+    drawText(window, "Candy Crush", 66, centerX, titleY, sf::Color(255, 125, 195),
+             sf::Color(110, 20, 80), 5.f);
+    drawText(window, "Match 3 or more sweets!", 18, centerX, titleY + 62, sf::Color(255, 230, 245));
 
-    sf::Text continueGame(font, "Continue", 30);
-    continueGame.setPosition({220.f, 320.f});
-
-    sf::Text exitGame(font, "Exit", 30);
-    exitGame.setPosition({220.f, 390.f});
-
-    // the selected option is yellow, the others stay white
-    if (menuSelection == 0)
+    // the six candies in a row, bouncing one after another
+    for (int type = 1; type <= CANDY_TYPES; type++)
     {
-        newGame.setFillColor(sf::Color::Yellow);
-    }
-    else if (menuSelection == 1)
-    {
-        continueGame.setFillColor(sf::Color::Yellow);
-    }
-    else if (menuSelection == 2)
-    {
-        exitGame.setFillColor(sf::Color::Yellow);
+        float x = centerX + (type - 3.5f) * 70.f;
+        float y = 255.f + sin(frameCount * 0.08f + type * 0.8f) * 8.f;
+        drawCandy(window, type, x, y, 0.9f, 1.f);
     }
 
-    window.draw(title);
-    window.draw(newGame);
-    window.draw(continueGame);
-    window.draw(exitGame);
+    // the three buttons
+    string labels[MENU_BUTTONS] = { "New Game", "Continue", "Exit" };
+    for (int i = 0; i < MENU_BUTTONS; i++)
+    {
+        float x = centerX - MENU_BUTTON_W / 2;
+        float y = MENU_FIRST_Y + i * MENU_GAP;
 
-    // shown after Continue was chosen but there was nothing to load
+        if (i == menuSelection)
+        {
+            // highlighted: a bit bigger, pink, white border, a candy on each side
+            const float GROW = 4.f;
+            drawRoundedRect(window, x - GROW, y - GROW, MENU_BUTTON_W + 2 * GROW,
+                            MENU_BUTTON_H + 2 * GROW, 22.f,
+                            sf::Color(255, 95, 170), sf::Color::White, 3.f);
+            drawText(window, labels[i], 28, centerX, y + MENU_BUTTON_H / 2, sf::Color::White,
+                     sf::Color(120, 20, 80), 3.f);
+
+            float wobble = sin(frameCount * 0.12f) * 4.f;
+            drawCandy(window, 6, x + 32 + wobble, y + MENU_BUTTON_H / 2, 0.5f, 1.f);
+            drawCandy(window, 6, x + MENU_BUTTON_W - 32 - wobble, y + MENU_BUTTON_H / 2, 0.5f, 1.f);
+        }
+        else
+        {
+            drawRoundedRect(window, x, y, MENU_BUTTON_W, MENU_BUTTON_H, 20.f,
+                            sf::Color(255, 255, 255, 38), sf::Color(255, 255, 255, 90), 2.f);
+            drawText(window, labels[i], 26, centerX, y + MENU_BUTTON_H / 2,
+                     sf::Color(255, 255, 255, 210));
+        }
+    }
+
+    // a small message under the buttons: "No saved game" (Continue found nothing)
+    // or "Game saved!" (after Esc in a game)
+    string message = "";
+    sf::Color messageColor(255, 225, 90);
     if (noSavedGame)
     {
-        sf::Text message(font, "No saved game", 20);
-        message.setPosition({220.f, 460.f});
-        message.setFillColor(sf::Color::Red);
-        window.draw(message);
+        message = "No saved game";
     }
+    else if (savedTimer > 0)
+    {
+        message = "Game saved!";
+        messageColor = sf::Color(130, 235, 150);
+    }
+    if (message != "")
+    {
+        const float PILL_W = 360.f, PILL_H = 40.f, PILL_Y = 572.f;
+        float alpha = (noSavedGame) ? 1.f : clamp01(savedTimer / 20.f);   // "saved" fades out
+        drawRoundedRect(window, centerX - PILL_W / 2, PILL_Y, PILL_W, PILL_H, 20.f,
+                        fade(sf::Color(0, 0, 0, 120), alpha), fade(messageColor, alpha), 2.f);
+        drawText(window, message, 20, centerX, PILL_Y + PILL_H / 2, fade(messageColor, alpha));
+    }
+
+    drawText(window, "Up / Down: choose     Enter: select     Esc in game: save",
+             14, centerX, 648.f, sf::Color(255, 255, 255, 160));
 }
 
 // Draws an error message on screen if level.txt is missing or invalid
 void drawLevelError(sf::RenderWindow& window)
 {
-    // SFML 3 requires the font, string, and character size when creating sf::Text
-    sf::Text errText(font, "Error: level.txt not found!\nPlace it next to app.exe and restart.", 24);
-    errText.setPosition({60.f, 270.f});
-    errText.setFillColor(sf::Color::Red);
-    window.draw(errText);
+    float centerX = WINDOW_W / 2.f;
+    sf::Color errorColor(255, 110, 120);
+
+    drawRoundedRect(window, centerX - 260.f, 230.f, 520.f, 180.f, 22.f,
+                    sf::Color(20, 10, 45, 220), errorColor, 3.f);
+    drawText(window, "Error: level.txt not found!", 28, centerX, 280.f, errorColor);
+    drawText(window, "Place it next to app.exe and restart.", 20, centerX, 330.f, sf::Color::White);
+    drawText(window, "Esc: back to the menu", 16, centerX, 375.f, sf::Color(255, 255, 255, 160));
 }
 
 // "YOU WIN" or "GAME OVER", the final score, and "Press Enter"
 void drawGameOver(sf::RenderWindow& window)
 {
-    sf::Text result(font, "", 50);
-    result.setPosition({170.f, 150.f});
+    if (gameOverFrames == 0)     // candies are still landing: show the board first
+        return;
 
-    if (playerWon)
-    {
-        result.setString("YOU WIN");
-        result.setFillColor(sf::Color::Green);
-    }
-    else
-    {
-        result.setString("GAME OVER");
-        result.setFillColor(sf::Color::Red);
-    }
+    float appear = clamp01(gameOverFrames / 30.f);   // 0 -> 1 in half a second
 
-    sf::Text finalScore(font, "Final Score: " + to_string(score), 28);
-    finalScore.setPosition({170.f, 300.f});
-    finalScore.setFillColor(sf::Color::White);
+    // dark layer over the board
+    sf::RectangleShape dim({(float)WINDOW_W, (float)WINDOW_H});
+    dim.setFillColor(sf::Color(10, 5, 25, static_cast<std::uint8_t>(185 * appear)));
+    window.draw(dim);
 
-    sf::Text instruction(font, "Press Enter", 25);
-    instruction.setPosition({170.f, 370.f});
-    instruction.setFillColor(sf::Color::Yellow);
+    float centerX = WINDOW_W / 2.f;
+    const float PANEL_W = 440.f, PANEL_H = 330.f;
+    float panelY = 175.f + (1 - appear) * 40.f;     // slides up a little while appearing
 
-    window.draw(result);
-    window.draw(finalScore);
-    window.draw(instruction);
+    drawRoundedRect(window, centerX - PANEL_W / 2, panelY, PANEL_W, PANEL_H, 26.f,
+                    fade(sf::Color(48, 26, 92, 245), appear), fade(sf::Color(255, 255, 255, 130), appear), 3.f);
+
+    string title = playerWon ? "YOU WIN!" : "GAME OVER";
+    string subtitle = playerWon ? "Target reached!" : "Out of moves";
+    sf::Color titleColor = playerWon ? sf::Color(255, 215, 70) : sf::Color(255, 90, 115);
+    float titleScale = 0.6f + 0.4f * appear;
+
+    drawText(window, title, 58, centerX, panelY + 62, fade(titleColor, appear),
+             fade(sf::Color(70, 10, 50), appear), 5.f, titleScale);
+    drawText(window, subtitle, 20, centerX, panelY + 112, fade(sf::Color(255, 230, 245), appear));
+
+    drawText(window, "FINAL SCORE", 15, centerX, panelY + 156, fade(sf::Color(255, 220, 245, 200), appear));
+    drawText(window, to_string(score), 50, centerX, panelY + 198, fade(sf::Color::White, appear),
+             fade(sf::Color(80, 20, 70), appear), 4.f);
+    drawText(window, "Target: " + to_string(target), 18, centerX, panelY + 242,
+             fade(sf::Color(255, 225, 90), appear));
+
+    // blinking "Press Enter"
+    float blink = 0.55f + 0.45f * sin(frameCount * 0.1f);
+    drawText(window, "Press Enter", 24, centerX, panelY + 290, fade(sf::Color::White, appear * blink));
+
+    // a candy on each side of the final score
+    int sideCandy = playerWon ? 6 : 1;
+    drawCandy(window, sideCandy, centerX - 120, panelY + 198, 0.7f, appear);
+    drawCandy(window, sideCandy, centerX + 120, panelY + 198, 0.7f, appear);
 }
 
 // =====================================================================
@@ -686,21 +1401,24 @@ void handleInput(sf::RenderWindow& window)
                 clicked = true;
             }
         }
-        else if (const auto* key = event->getIf<sf::Event::KeyPressed>())
-        {
-            if (key->code == sf::Keyboard::Key::Escape)
-                pressedKey = ESCAPE;
-            else if (key->code == sf::Keyboard::Key::Enter)
-                pressedKey = ENTER;
-            else if (key->code == sf::Keyboard::Key::Up)
-                pressedKey = UP;
-            else if (key->code == sf::Keyboard::Key::Down)
-                pressedKey = DOWN;
-        }
+            else if(const auto*key=event->getIf<sf::Event::KeyPressed>())
+            { 
+                if(key->code==sf::Keyboard::Key::Escape)
+                pressedKey=ESCAPE;
+                else if(key->code==sf::Keyboard::Key::Enter)
+                pressedKey=ENTER;
+                else if(key->code==sf::Keyboard::Key::Up)
+                pressedKey=UP;
+                else if(key->code==sf::Keyboard::Key::Down)
+                pressedKey=DOWN;
+            }
+        
+        
     }
 }
 
 // Step 2 of the loop: change the game
+
 void updateGame(sf::RenderWindow& window)
 {
     switch (gameState)
@@ -710,6 +1428,7 @@ void updateGame(sf::RenderWindow& window)
             if (pressedKey == UP)
             {
                 menuSelection--;
+
                 if (menuSelection < 0)
                 {
                     menuSelection = 2;
@@ -718,6 +1437,7 @@ void updateGame(sf::RenderWindow& window)
             else if (pressedKey == DOWN)
             {
                 menuSelection++;
+
                 if (menuSelection > 2)
                 {
                     menuSelection = 0;
@@ -739,12 +1459,12 @@ void updateGame(sf::RenderWindow& window)
                     }
                     else
                     {
-                        noSavedGame = true;   // stay on the menu and show "No saved game"
+                        noSavedGame = true;
                     }
                 }
                 else if (menuSelection == 2)
                 {
-                    window.close();
+                   window.close();
                 }
             }
             break;
@@ -754,7 +1474,7 @@ void updateGame(sf::RenderWindow& window)
         {
             if (pressedKey == ESCAPE)
             {
-                if (!levelMissing)    // do not overwrite a good save with an empty board
+                if (!levelMissing)
                 {
                     saveGame();
                 }
@@ -785,7 +1505,46 @@ void updateGame(sf::RenderWindow& window)
 // Step 3 of the loop: draw everything
 void drawGame(sf::RenderWindow& window)
 {
+    // ---- looks-only bookkeeping: counters, animations, messages ----
+    frameCount++;
+    updateAnimations();
+    updateParticles();
+
+    // a game just started (New Game or Continue): the candies rain down
+    if (lastDrawnState == MENU && gameState == PLAYING && !levelMissing)
+    {
+        dropInWholeBoard();
+    }
+    // Esc in a game: the game was saved, tell the player on the menu
+    if (lastDrawnState == PLAYING && gameState == MENU && !levelMissing)
+    {
+        savedTimer = SAVED_FRAMES;
+    }
+    // the game just ended: wait until the last candies have landed, then fade in
+    // the panel (and throw confetti if the player won)
+    if (gameState == GAME_OVER)
+    {
+        if (lastDrawnState != GAME_OVER)
+        {
+            gameOverFrames = 0;
+        }
+        if (!isAnimating())
+        {
+            gameOverFrames++;
+            if (gameOverFrames == 1 && playerWon)
+            {
+                spawnConfetti();
+            }
+        }
+    }
+    if (gameState == MENU)
+    {
+        popupTimer = 0;
+    }
+    lastDrawnState = gameState;
+
     window.clear(sf::Color(40, 20, 60));   // background colour
+    drawBackground(window);
 
     // each state draws only its own screen
     switch (gameState)
@@ -803,50 +1562,39 @@ void drawGame(sf::RenderWindow& window)
             {
                 drawBoard(window);
                 drawHUD(window);
+                drawPopup(window);
             }
             break;
 
         case GAME_OVER:
+            drawBoard(window);          // the final board stays visible behind the panel
+            drawHUD(window);
             drawGameOver(window);
             break;
     }
 
+    drawParticles(window);              // pop dots and confetti on top of everything
     window.display();
 }
 
 int main()
 {
-    srand(time(0));
-    sf::RenderWindow window(sf::VideoMode({600, 680}), "Candy Crush");
+    srand(time(0));        // so refill() gives different candies every run
+
+    // 1. the window; anti-aliasing makes the edges of the round shapes smooth
+    sf::ContextSettings settings;
+    settings.antiAliasingLevel = 8;
+    sf::RenderWindow window(sf::VideoMode({WINDOW_W, WINDOW_H}), "Candy Crush",
+                            sf::Style::Titlebar | sf::Style::Close, sf::State::Windowed, settings);
     window.setFramerateLimit(60);
 
+    // 2. the font for all text; without it nothing can be drawn, so stop
+    if (!loadFont())
+    {
+        return -1;
+    }
 
-//    loadLevel();     //test lines
-//    board[1][0] = 0;
-//    board[3][0] = 0;
-//    board[4][0] = 0;
-//   cout<<"Matches:"<<findMatches()<<endl;//test line
-//  resolveMatches();
-
-//     printMarked();//test line
-// cout << "Removed:" << removeMatches() << endl;//test lines
-// printBoard();
-// cout<<"---"<<endl;
-//dropCandies();
-// printBoard();//test line
-// cout<<"---"<<endl;
-// cout << "Score:" << score << endl;// test line 
-//<<<<<<< Updated upstream
-// cout << "Matches left:" << findMatches() << endl;
-//=======
-//>>>>>>> Stashed changes
-// refill();
-// printBoard();
-if(!loadFont())
-{ return -1;
-}
-
-
+    // 3. the game loop: read the input, change the game, draw it, until the window is closed
     while (window.isOpen())
     {
         handleInput(window);
