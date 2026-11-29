@@ -632,70 +632,84 @@ void drawPopup(sf::RenderWindow& window)
 //  (written first because Saim's trySwap calls these)
 // =====================================================================
 
-// Clears marked[][], checks every group of 3 in rows and columns,
-// marks them, and returns how many candies are marked
+// Debug only: prints marked[][] to the console, one row per line
 void printMarked()
 {
-    for(int r=0;r<ROWS;r++)
+    for (int r = 0; r < ROWS; r++)
     {
-        for(int c=0;c<COLS;c++)
+        for (int c = 0; c < COLS; c++)
         {
-            cout<<marked[r][c]<<" ";
+            cout << marked[r][c] << " ";
         }
-        cout<<endl;
+        cout << endl;   // new line after each row
     }
 }
+
+// Debug only: prints board[][] to the console, one row per line
 void printBoard()
 {
-    for(int r=0;r<ROWS;r++)
+    for (int r = 0; r < ROWS; r++)
     {
-        for(int c=0;c<COLS;c++)
+        for (int c = 0; c < COLS; c++)
         {
-            cout<<board[r][c]<<" ";
+            cout << board[r][c] << " ";
         }
-        cout<<endl;
+        cout << endl;   // new line after each row
     }
 }
+
+// Clears marked[][], checks every group of 3 in rows and columns,
+// marks them, and returns how many candies are marked
 int findMatches()
 {
-    for(int r=0;r<ROWS;r++)
+    // 1. clear the marks from the last check
+    for (int r = 0; r < ROWS; r++)
     {
-        for(int c=0;c<COLS;c++)
+        for (int c = 0; c < COLS; c++)
         {
-            marked[r][c]=false;
+            marked[r][c] = false;
         }
     }
-    int count=0;
 
-    for(int r=0;r<ROWS;r++)
+    // 2. look for 3 in a row, left to right
+    //    (c + 2 < COLS so c + 2 never goes past the last column)
+    for (int r = 0; r < ROWS; r++)
     {
-        for(int c=0;c+2<COLS;c++)
+        for (int c = 0; c + 2 < COLS; c++)
         {
-           if(board[r][c]!=0 && board[r][c]==board[r][c+1] && board[r][c]==board[r][c+2])
-           {
-            marked[r][c]=true;
-            marked[r][c+1]=true;
-            marked[r][c+2]=true;
-           }
+            // 0 is an empty cell, so it can never be part of a match
+            if (board[r][c] != 0 && board[r][c] == board[r][c + 1] && board[r][c] == board[r][c + 2])
+            {
+                marked[r][c] = true;
+                marked[r][c + 1] = true;
+                marked[r][c + 2] = true;
+            }
         }
     }
-     for(int r=0;r+2<ROWS;r++)
+
+    // 3. look for 3 in a column, top to bottom
+    //    (r + 2 < ROWS so r + 2 never goes past the last row)
+    for (int r = 0; r + 2 < ROWS; r++)
     {
-        for(int c=0;c<COLS;c++)
+        for (int c = 0; c < COLS; c++)
         {
-           if(board[r][c]!=0 && board[r][c]==board[r+1][c] && board[r+1][c]==board[r+2][c])
-           {
-            marked[r][c]=true;
-            marked[r+1][c]=true;
-            marked[r+2][c]=true;
-           }
+            if (board[r][c] != 0 && board[r][c] == board[r + 1][c] && board[r + 1][c] == board[r + 2][c])
+            {
+                marked[r][c] = true;
+                marked[r + 1][c] = true;
+                marked[r + 2][c] = true;
+            }
         }
     }
-    for(int r=0;r<ROWS;r++)
+
+    // 4. count the marked cells; a candy in both a row and a column
+    //    is counted once, because it is only marked once
+    int count = 0;
+    for (int r = 0; r < ROWS; r++)
     {
-        for(int c=0;c<COLS;c++)
+        for (int c = 0; c < COLS; c++)
         {
-            if(marked[r][c])
+            if (marked[r][c])
             {
                 count++;
             }
@@ -708,58 +722,64 @@ int findMatches()
 // Returns how many candies were removed
 int removeMatches()
 {
-    int removed =0;
-    for(int r=0;r<ROWS;r++)
+    int removed = 0;
+
+    for (int r = 0; r < ROWS; r++)
     {
-        for(int c=0;c<COLS;c++)
+        for (int c = 0; c < COLS; c++)
         {
-            if(marked[r][c])
+            if (marked[r][c])
             {
-                gfxPop(r,c);   // [GFX]
-                board[r][c]=0;
-                score+=POINTS_PER_CANDY;
+                gfxPop(r, c);                 // [GFX] pop effect, must run before the cell is cleared
+                board[r][c] = 0;              // 0 = empty
+                score += POINTS_PER_CANDY;    // 10 points for every candy
                 removed++;
             }
-
         }
     }
-    gfxMatchRound();   // [GFX]
+
+    gfxMatchRound();   // [GFX] one round of the chain is done
     return removed;
 }
 
 // One column at a time, bottom-up, using writeRow, so candies fall into gaps
 void dropCandies()
 {
-   for(int c=0;c<COLS;c++)
-   {
-     int writeRow=ROWS-1;
-    for(int r=ROWS-1;r>=0;r--)
+    for (int c = 0; c < COLS; c++)
     {
-       if(board[r][c]!=0)
-       {
-        board[writeRow][c]=board[r][c];
-        gfxFall(r,writeRow,c);   // [GFX]
-        writeRow--;
-       }
+        // writeRow is the lowest row that is still waiting for a candy
+        int writeRow = ROWS - 1;
+
+        // 1. walk up the column; every candy found moves down to writeRow
+        for (int r = ROWS - 1; r >= 0; r--)
+        {
+            if (board[r][c] != 0)
+            {
+                board[writeRow][c] = board[r][c];
+                gfxFall(r, writeRow, c);   // [GFX] the candy falls from row r to writeRow
+                writeRow--;                // the next candy lands one row higher
+            }
+        }
+
+        // 2. everything above the last landed candy is now empty
+        for (int r = 0; r <= writeRow; r++)
+        {
+            board[r][c] = 0;
+        }
     }
-    for(int r=0;r<=writeRow;r++)
-    {
-        board[r][c]=0;
-    }
-   }
 }
 
 // Every cell that is still 0 gets rand() % 6 + 1
 void refill()
 {
-    for(int r=0;r<ROWS;r++)
+    for (int r = 0; r < ROWS; r++)
     {
-        for(int c=0;c<COLS;c++)
+        for (int c = 0; c < COLS; c++)
         {
-            if(board[r][c]==0)
+            if (board[r][c] == 0)
             {
-                board[r][c]=rand() % 6+1;
-                gfxNew(r,c);   // [GFX]
+                board[r][c] = rand() % 6 + 1;   // a random candy from 1 to 6
+                gfxNew(r, c);                   // [GFX] the new candy falls in from above
             }
         }
     }
@@ -768,7 +788,8 @@ void refill()
 // Repeats remove, drop, refill while findMatches() > 0 (chains)
 void resolveMatches()
 {
-    while(findMatches()>0)
+    // refilled candies can make new matches, so keep going until the board is calm
+    while (findMatches() > 0)
     {
         removeMatches();
         dropCandies();
@@ -778,52 +799,63 @@ void resolveMatches()
 
 // BONUS: tries every right and down swap, returns true if one makes a match
 // and puts the two cells in r1, c1, r2, c2
+// Every swap is undone after it is tested, so the board is never changed
 bool findWorkingSwap(int& r1, int& c1, int& r2, int& c2)
 {
+    int temp, result;   // declared ONCE here, so no more "redeclaration" error
 
-    int temp, result;                  // declared ONCE here, so no more "redeclaration" error
     for (int r = 0; r < ROWS; r++)
     {
         for (int c = 0; c < COLS; c++)
         {
-            if (c + 1 < COLS)          // right neighbour
+            // 1. try swapping with the right neighbour
+            if (c + 1 < COLS)
             {
-                 temp=board[r][c];
-                board[r][c]=board[r][c+1];
-                board[r][c+1]=temp;
+                // swap, test, swap back
+                temp = board[r][c];
+                board[r][c] = board[r][c + 1];
+                board[r][c + 1] = temp;
+
                 result = findMatches();
-                temp=board[r][c];
-                board[r][c]=board[r][c+1];
-                board[r][c+1]=temp;
+
+                temp = board[r][c];
+                board[r][c] = board[r][c + 1];
+                board[r][c + 1] = temp;
+
                 if (result > 0)
                 {
-                    r1 = r;  c1 = c;      // first cell
-                    r2 = r;  c2 = c+1;      // second cell (the right neighbour)
+                    r1 = r;   c1 = c;       // first cell
+                    r2 = r;   c2 = c + 1;   // second cell (the right neighbour)
                     return true;
                 }
             }
-            if (r+1 < ROWS)            // down neighbour
+
+            // 2. try swapping with the neighbour below
+            if (r + 1 < ROWS)
             {
-                // same steps, but swap board[r][c] with board[r+1][c]
-                 temp=board[r][c];
-                board[r][c]=board[r+1][c];
-                board[r+1][c]=temp;
+                // same steps, but swap board[r][c] with board[r + 1][c]
+                temp = board[r][c];
+                board[r][c] = board[r + 1][c];
+                board[r + 1][c] = temp;
+
                 result = findMatches();
-                temp=board[r][c];
-                board[r][c]=board[r+1][c];
-                board[r+1][c]=temp;
+
+                temp = board[r][c];
+                board[r][c] = board[r + 1][c];
+                board[r + 1][c] = temp;
+
                 if (result > 0)
                 {
-                    r1 = r;  c1 = c;      // first cell
-                    r2 = r+1;  c2 = c;      // second cell (the right neighbour)
+                    r1 = r;       c1 = c;   // first cell
+                    r2 = r + 1;   c2 = c;   // second cell (the neighbour below)
                     return true;
                 }
-
-                // second cell is now r+1 and c
             }
         }
     }
-    return false;   
+
+    // no swap on the whole board makes a match
+    return false;
 }
 
 // =====================================================================
