@@ -36,7 +36,7 @@ bool playerWon = false;        // decides "YOU WIN" or "GAME OVER" text
 bool clicked = false;
 int  clickX = 0, clickY = 0;
 int  pressedKey = NONE;
-int menuSelection=0;
+int  menuSelection = 0;        // which menu button is highlighted
 
 // ---- Menu / error flags ----
 bool levelMissing = false;     // true if loadLevel() failed, drawGame() shows the error instead of the board
@@ -464,6 +464,12 @@ int shakeR1 = 0, shakeC1 = 0, shakeR2 = 0, shakeC2 = 0;
 // "Game saved!" on the menu after Esc
 int savedTimer = 0;
 
+// ---- BONUS: hint ----
+const int HINT_FRAMES = 300;         // 5 seconds at 60 frames per second
+int  idleFrames = 0;                 // frames since the player last clicked
+bool hintShown = false;              // true while the hint is highlighted
+int  hintR1 = 0, hintC1 = 0, hintR2 = 0, hintC2 = 0;   // the two cells of the hint
+
 // moves a number one step closer to 0 without jumping past it
 float moveTowardZero(float value, float step)
 {
@@ -627,36 +633,39 @@ void drawPopup(sf::RenderWindow& window)
     }
 }
 
+// BONUS (hint): the player clicked or a new game started -> the hint goes away
+// and the 5 second timer starts again
+void resetHint()
+{
+    idleFrames = 0;
+    hintShown = false;
+}
+
+// BONUS (hint): a pulsing gold frame around the two cells of the hint swap
+void drawHint(sf::RenderWindow& window)
+{
+    if (!hintShown)
+        return;
+
+    float pulse = 0.65f + 0.35f * sin(frameCount * 0.15f);
+    int hintRows[2] = { hintR1, hintR2 };
+    int hintCols[2] = { hintC1, hintC2 };
+
+    for (int i = 0; i < 2; i++)
+    {
+        drawRoundedRect(window,
+                        BOARD_X + hintCols[i] * CELL + CELL_GAP / 2,
+                        BOARD_Y + hintRows[i] * CELL + CELL_GAP / 2,
+                        CELL - CELL_GAP, CELL - CELL_GAP, 10.f,
+                        sf::Color(255, 215, 70, 40),
+                        fade(sf::Color(255, 215, 70), pulse), 4.f);
+    }
+}
+
 // =====================================================================
 //  UBAID - finding matches, clearing, falling, refilling
 //  (written first because Saim's trySwap calls these)
 // =====================================================================
-
-// Debug only: prints marked[][] to the console, one row per line
-void printMarked()
-{
-    for (int r = 0; r < ROWS; r++)
-    {
-        for (int c = 0; c < COLS; c++)
-        {
-            cout << marked[r][c] << " ";
-        }
-        cout << endl;   // new line after each row
-    }
-}
-
-// Debug only: prints board[][] to the console, one row per line
-void printBoard()
-{
-    for (int r = 0; r < ROWS; r++)
-    {
-        for (int c = 0; c < COLS; c++)
-        {
-            cout << board[r][c] << " ";
-        }
-        cout << endl;   // new line after each row
-    }
-}
 
 // Clears marked[][], checks every group of 3 in rows and columns,
 // marks them, and returns how many candies are marked
@@ -858,6 +867,64 @@ bool findWorkingSwap(int& r1, int& c1, int& r2, int& c2)
     return false;
 }
 
+// BONUS: fills the whole board with new random candies, and keeps doing it
+// until the board has no match AND at least one swap works
+void shuffleBoard()
+{
+    int r1, c1, r2, c2;   // only needed to call findWorkingSwap
+
+    do
+    {
+        for (int r = 0; r < ROWS; r++)
+        {
+            for (int c = 0; c < COLS; c++)
+            {
+                board[r][c] = rand() % 6 + 1;   // a random candy from 1 to 6
+            }
+        }
+        // try again if the new board already has a match,
+        // or if it is stuck again (no swap works)
+    } while (findMatches() > 0 || !findWorkingSwap(r1, c1, r2, c2));
+}
+
+// BONUS: if no swap works at all, shuffle the board and tell the player.
+// Called at the start of a game and after every move.
+void checkShuffle()
+{
+    int r1, c1, r2, c2;
+
+    if (!findWorkingSwap(r1, c1, r2, c2))
+    {
+        shuffleBoard();
+        dropInWholeBoard();                                   // [GFX] the new candies rain down
+        showPopup("Shuffling...", 0, sf::Color(130, 220, 255));   // [GFX] tell the player what happened
+        selRow = -1;                                          // nothing stays selected
+        selCol = -1;
+    }
+}
+
+// BONUS: counts the frames without a click. After 5 seconds (300 frames)
+// it finds the first working swap and shows it as a hint.
+// Called once per frame while playing.
+void updateHint()
+{
+    if (hintShown)
+        return;
+
+    // candies still falling or sliding: the player cannot move yet, so do not count
+    if (isAnimating())
+    {
+        idleFrames = 0;
+        return;
+    }
+
+    idleFrames++;
+    if (idleFrames >= HINT_FRAMES)
+    {
+        hintShown = findWorkingSwap(hintR1, hintC1, hintR2, hintC2);
+    }
+}
+
 // =====================================================================
 //  SAIM - board from file, selecting and swapping, saving
 // =====================================================================
@@ -898,7 +965,7 @@ bool loadLevel()
 }
 
 // Nested loops: dark square for each cell, candy on top,
-// white ring on the selected candy
+// white ring on the selected candy, gold frame for the hint
 void drawBoard(sf::RenderWindow& window)
 {
     float boardWidth = COLS * CELL, boardHeight = ROWS * CELL;
@@ -979,6 +1046,9 @@ void drawBoard(sf::RenderWindow& window)
             }
         }
     }
+
+    // 4. BONUS: the hint frame on top (only drawn while a hint is showing)
+    drawHint(window);
 }
 
 // Turns a click in pixels into a row and column
@@ -1006,7 +1076,8 @@ bool cellFromClick(int x, int y, int& row, int& col)
 }
 
 // Swaps two candies. If findMatches() is 0, swaps them back (no move used).
-// Otherwise: movesLeft--, resolveMatches(), checkGameEnd()
+// Otherwise: movesLeft--, resolveMatches(), checkGameEnd(),
+// and the board is shuffled if no swap works any more
 void trySwap(int r1, int c1, int r2, int c2)
 {
     // 1. swap the two candies; temp keeps the first candy safe
@@ -1032,6 +1103,12 @@ void trySwap(int r1, int c1, int r2, int c2)
         movesLeft--;
         resolveMatches();
         checkGameEnd();
+
+        // BONUS: the game goes on, but no swap works -> shuffle
+        if (gameState == PLAYING)
+        {
+            checkShuffle();
+        }
     }
 
     // 4. either way, nothing is selected after a swap
@@ -1272,13 +1349,20 @@ void checkGameEnd()
 // score = 0, nothing selected, calls loadLevel(), gameState = PLAYING
 void startNewGame()
 {
-     score = 0;
+    score = 0;
     selRow = -1;            // -1 means nothing is selected
     selCol = -1;
 
     // loadLevel() returns false if level.txt is missing, so levelMissing
     // becomes true and drawGame() shows the error instead of the board
     levelMissing = !loadLevel();
+
+    // BONUS: a fresh game starts without a hint, and the board must have a move
+    resetHint();
+    if (!levelMissing)
+    {
+        checkShuffle();
+    }
 
     noSavedGame = false;    // hide the "No saved game" message
     gameState = PLAYING;
@@ -1426,7 +1510,7 @@ void drawGameOver(sf::RenderWindow& window)
 // Step 1 of the loop: read what the player did
 void handleInput(sf::RenderWindow& window)
 {
-   // 1. reset the saved input, so a click or key lasts only one frame
+    // 1. reset the saved input, so a click or key lasts only one frame
     clicked = false;
     pressedKey = NONE;
 
@@ -1472,10 +1556,8 @@ void handleInput(sf::RenderWindow& window)
 }
 
 // Step 2 of the loop: change the game
-
 void updateGame(sf::RenderWindow& window)
 {
-   
     switch (gameState)
     {
         case MENU:
@@ -1511,6 +1593,8 @@ void updateGame(sf::RenderWindow& window)
                     {
                         levelMissing = false;
                         noSavedGame = false;
+                        resetHint();                    // BONUS: no hint yet, 5 seconds start again
+                        checkShuffle();                 // BONUS: a saved board must still have a move
                         gameState = PLAYING;
                     }
                     else
@@ -1539,11 +1623,18 @@ void updateGame(sf::RenderWindow& window)
                 gameState = MENU;
                 selRow = -1;                            // nothing stays selected
                 selCol = -1;
+                resetHint();
             }
             // a click on the board selects or swaps candies
             else if (clicked)
             {
+                resetHint();                            // BONUS: a click removes the hint
                 handleBoardClick();
+            }
+            // no click this frame: count towards the hint
+            else if (!levelMissing)
+            {
+                updateHint();                           // BONUS: hint after 5 seconds
             }
             break;
         }
